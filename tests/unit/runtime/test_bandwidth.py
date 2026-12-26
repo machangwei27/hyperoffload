@@ -1,0 +1,69 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Unit tests for profile_transfer_bandwidth."""
+
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch, MagicMock
+
+from hyper_offload.runtime.bandwidth import (
+    profile_transfer_bandwidth,
+)
+
+
+class TestProfileTransferBandwidth(unittest.TestCase):
+    """profile_transfer_bandwidth behaviour."""
+
+    def test_no_accelerator_raises(self) -> None:
+        """When accelerator is not available, should raise RuntimeError."""
+        with patch("torch.accelerator.is_available", return_value=False):
+            with self.assertRaises(RuntimeError):
+                profile_transfer_bandwidth()
+
+    def test_runtime_error_propagates(self) -> None:
+        """When profiling raises RuntimeError, it should propagate."""
+        with patch("torch.accelerator.is_available", return_value=True):
+            with patch(
+                "torch.accelerator.current_accelerator",
+                side_effect=RuntimeError("no device"),
+            ):
+                with self.assertRaises(RuntimeError):
+                    profile_transfer_bandwidth()
+
+
+    def test_warmup_and_isolated_delay_do_not_choose_policy_bandwidth(self):
+        samples = [100., 100., 1., 2., 1., 2., 1., 2., 50., 60., 1., 2.]
+        diagnostics = {}
+        with patch('torch.accelerator.is_available', return_value=True), \
+             patch('torch.accelerator.current_accelerator', return_value='cpu'), \
+             patch('hyper_offload.runtime.bandwidth.torch.empty', return_value=MagicMock()), \
+             patch('hyper_offload.runtime.bandwidth.DeviceTimer') as timer:
+            timer.return_value.stop.side_effect = samples
+            result = profile_transfer_bandwidth(diagnostics=diagnostics)
+        self.assertEqual(result, (15.625, 7.8125))
+        self.assertEqual(diagnostics['warmup_ms'], (100., 100.))
+        self.assertEqual(diagnostics['d2h_samples_ms'], (1., 1., 1., 50., 1.))
+        self.assertEqual(diagnostics['h2d_samples_ms'], (2., 2., 2., 60., 2.))
+        self.assertGreaterEqual(diagnostics['elapsed_seconds'], 0.)
+
+    def test_persistent_slower_transfer_is_retained(self):
+        with patch('torch.accelerator.is_available', return_value=True), \
+             patch('torch.accelerator.current_accelerator', return_value='cpu'), \
+             patch('hyper_offload.runtime.bandwidth.torch.empty', return_value=MagicMock()), \
+             patch('hyper_offload.runtime.bandwidth.DeviceTimer') as timer:
+            timer.return_value.stop.side_effect = [1., 1., 1., 4., 1., 4., 1., 4., 1., 1., 1., 1.]
+            result = profile_transfer_bandwidth()
+        self.assertEqual(result, (15.625, 3.90625))

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hyper-offload"
+version = "0.2.0"
+description = "Framework-independent activation offload for PyTorch eager and FX execution"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+dependencies = ["torch>=2.7"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"hyper_offload.compression" = ["native/*.cpp", "native/*.txt", "native/*.sh", "native/vendor/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit", "tests/compilation", "tests/test_integrations.py", "tests/test_independence.py"]
+addopts = "--import-mode=importlib"
+

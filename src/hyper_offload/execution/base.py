@@ -1,0 +1,492 @@
+# Copyright 2026 Huawei Technologies Co., Ltd
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ============================================================================
+"""Base executor definition."""
+
+from __future__ import annotations
+
+import logging
+import weakref
+from collections import Counter, deque
+from threading import RLock, local
+from abc import ABC, abstractmethod
+from collections import defaultdict
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
+
+import torch
+from torch.utils._pytree import tree_flatten, tree_unflatten
+
+from hyper_offload.execution.tensor import ShadowTensor
+
+if TYPE_CHECKING:
+    from hyper_offload.runtime.residency import ResidencyManager
+
+logger = logging.getLogger(__name__)
+
+
+class OpaqueRegionStart(torch.autograd.Function):
+    """Autograd function to mark the start of an opaque region."""
+
+    @staticmethod
+    def forward(ctx: Any, executor: BaseExecutor, func_name: str, dummy: torch.Tensor, *inputs: Any) -> Any:
+        """Forward pass for the start boundary."""
+        ctx.executor = executor
+        ctx.func_name = func_name
+        ctx.opaque_region_start = True
+        ctx.generation = executor._generation
+        ctx.set_materialize_grads(False)
+        return (dummy,) + inputs
+
+    @staticmethod
+    def backward(ctx: Any, grad_dummy: Any, *grad_inputs: Any) -> Any:  # pylint: disable=unused-argument
+        """Backward pass for the start boundary."""
+        executor = ctx.executor
+        executor.check_opaque_scope(ctx.generation)
+        # The backward worker may not be the forward worker that entered the
+        # Python-side opaque scope.  Its thread-local depth is then already
+        # zero; only close a local scope when one exists.
+        if executor._opaque_depth > 0:  # pylint: disable=protected-access
+            executor.exit_opaque_region()
+
+        # Reconstruct the backward op using on_op_end.
+        # Outputs of the backward op are grad_inputs.
+        # func/args/kwargs were cached by on_op_begin in OpaqueRegionEnd.backward.
+        # on_op_end already shadows via apply_shadows and caches the bindings,
+        # so we can use its return value directly.
+        with executor._dispatch_lock:  # pylint: disable=protected-access
+            grad_inputs = executor.on_op_end(grad_inputs)
+
+        return (None, None, None) + tuple(grad_inputs)
+
+
+class OpaqueRegionEnd(torch.autograd.Function):
+    """Autograd function to mark the end of an opaque region."""
+
+    @staticmethod
+    def forward(ctx: Any, executor: BaseExecutor, func_name: str, backward_inputs: tuple,
+                dummy: torch.Tensor, *outputs: Any) -> Any:  # pylint: disable=unused-argument
+        """Forward pass for the end boundary.
+
+        Wraps raw tensors into :class:`ShadowTensor` **inside** the
+        autograd boundary.  This is required for the autograd engine to
+        correctly link tensor-subclass outputs into the computation graph
+        (subclass fixup).  The wrapping happens here instead of in
+        :meth:`execute_opaque_op` so that :meth:`on_op_end` always
+        receives raw tensors regardless of execution path.
+        """
+        ctx.executor = executor
+        ctx.func_name = func_name
+        ctx.opaque_region_end = True
+        # Managed inputs stay logical ShadowTensor references. Replay may keep
+        # other inputs native when their storage never needs to move.
+        # They are cleared at backward entry instead of retaining buffers until
+        # the output graph itself is destroyed after the training step.
+        ctx.backward_inputs = backward_inputs
+        ctx.generation = executor._generation
+        ctx.set_materialize_grads(False)
+        # 'outputs' is a flat tuple of tensors passed via .apply(*flat_res).
+        # on_op_end has already been called and cached output_bindings
+        # via apply_shadows; use them to avoid a redundant traversal.
+        # pylint: disable=protected-access
+        wrapped = tuple(executor.apply_shadows(outputs, executor._last_output_bindings))
+        non_differentiable = [
+            value
+            for original, value in zip(outputs, wrapped)
+            if isinstance(original, torch.Tensor) and not original.requires_grad
+        ]
+        if non_differentiable:
+            ctx.mark_non_differentiable(*non_differentiable)
+        return wrapped
+
+    @staticmethod
+    def backward(ctx: Any, *grad_outputs: Any) -> Any:
+        """Backward pass for the end boundary."""
+        executor = ctx.executor
+        executor.check_opaque_scope(ctx.generation)
+
+        def bwd_dummy(*_args: Any, **_kwargs: Any) -> Any:
+            """Dummy backward function that records the op boundary."""
+
+        bwd_dummy.__name__ = ctx.func_name + "_bwd"
+
+        backward_inputs = ctx.backward_inputs
+        ctx.backward_inputs = ()
+        inputs = (grad_outputs, backward_inputs) if backward_inputs else grad_outputs
+        with executor._dispatch_lock:  # pylint: disable=protected-access
+            executor.on_op_begin(bwd_dummy, inputs, {})
+        executor.enter_opaque_region()
+        with torch.utils._python_dispatch._disable_current_modes():  # pylint: disable=protected-access
+            dummy_grad = torch.zeros(1)
+        return (None, None, None, dummy_grad) + grad_outputs
+
+
+class BaseExecutor(ABC):
+    """Abstract base class for execution phases (warmup or replay).
+
+    Executors implement phase-specific lifecycle callbacks. Raw PyTorch
+    dispatch mechanics are handled by :class:`ActivationDispatchMode`.
+    """
+
+    def __init__(
+        self,
+        residency_manager: ResidencyManager,
+    ) -> None:
+        self._dispatch_lock = RLock()
+        self._thread_state = local()
+        self.execution_lane: Callable[[], tuple | None] = self._default_execution_lane
+        self.graph_opaque: Callable[[], bool] = self._default_graph_opaque
+        self.sequence_counter = -1
+        self._input_leases: Counter[int] = Counter()
+        self._retirement_queue: deque[int] = deque()
+        self.residency_manager = residency_manager
+        #: sid -> WeakSet of alive shadows (used only for ``retained_sids``
+        #: computation at the end of warmup.
+        self._alive_shadows: dict[int, weakref.WeakSet[ShadowTensor]] = defaultdict(weakref.WeakSet)
+        self._generation = 0
+        self._session_active = False
+
+        # Cached by on_op_begin for use in on_op_end.
+        self.op_idx = -1
+        self._opaque_depth = 0
+        self._last_func = None
+        self._last_args = None
+        self._last_kwargs = None
+        self._last_flat_inputs = None
+        self._last_output_bindings = None
+
+    @staticmethod
+    def _default_execution_lane() -> tuple | None:
+        return None
+
+    @staticmethod
+    def _default_graph_opaque() -> bool:
+        return False
+
+    @property
+    def op_idx(self) -> int:
+        return getattr(self._thread_state, "op_idx", -1)
+
+    @op_idx.setter
+    def op_idx(self, value: int) -> None:
+        self._thread_state.op_idx = value
+
+    def _thread_value(self, name: str, default: Any = None) -> Any:
+        return getattr(self._thread_state, name, default)
+
+    def _thread_property(name: str, default: Any = None):
+        def getter(self):
+            return self._thread_value(name, default)
+        def setter(self, value):
+            setattr(self._thread_state, name, value)
+        return property(getter, setter)
+
+    _opaque_depth = _thread_property("_opaque_depth", 0)
+    _last_func = _thread_property("_last_func")
+    _last_args = _thread_property("_last_args")
+    _last_kwargs = _thread_property("_last_kwargs")
+    _last_flat_inputs = _thread_property("_last_flat_inputs")
+    _last_output_bindings = _thread_property("_last_output_bindings")
+
+    @property
+    def in_opaque_region(self) -> bool:
+        """Return True if the executor is currently inside an opaque region."""
+        return self._opaque_depth > 0 or self.graph_opaque()
+
+    def enter_opaque_region(self) -> None:
+        """Enter an opaque region where fine-grained tracing is suspended."""
+        self._opaque_depth += 1
+
+    def exit_opaque_region(self) -> None:
+        """Exit an opaque region."""
+        if self._opaque_depth <= 0:
+            raise RuntimeError("opaque region depth underflow")
+        self._opaque_depth -= 1
+
+    def check_opaque_scope(self, generation):
+        """Autograd workers must use the originating active session generation."""
+        if not self._session_active or self._generation != generation:
+            raise RuntimeError("opaque backward must run inside its originating session scope")
+
+    def execute_opaque_op(self, func_name: str, fn: Callable, args: tuple, kwargs: dict, *,
+                          track_backward_inputs: bool = False) -> Any:
+        """Execute a function as a single virtual op.
+
+        Wraps the function execution into a single "virtual op" in the
+        execution trace, while suspending fine-grained tracing for
+        internal operations.
+
+        The lifecycle hook order is:
+
+        1. :meth:`on_op_begin` — pre-actions.
+        2. Opaque region (inner ops bypass lifecycle hooks).
+        3. :meth:`on_op_end` — trace recording with **raw** tensors
+           (consistent with :meth:`dispatch`).
+        4. :meth:`OpaqueRegionEnd` — autograd boundary that wraps
+           outputs into :class:`ShadowTensor` **inside** the autograd
+           function (required for correct subclass graph linkage).
+
+        Steps 3 and 4 happen **inside** the opaque region so that any
+        incidental dispatch triggered by the autograd engine during
+        :meth:`OpaqueRegionEnd.apply` does not invoke lifecycle hooks.
+        """
+        if self.in_opaque_region:
+            return fn(*args, **kwargs)
+        self._validate_input_ownership(args, kwargs)
+
+        def fwd_dummy(*_a: Any, **_kw: Any) -> Any:
+            """Dummy forward function that records the op boundary."""
+
+        fwd_dummy.__name__ = func_name + "_fwd"
+        # The runtime retires input Host snapshots below, even for a callable
+        # whose body happens to be read-only. Trace this as a version boundary
+        # so a replay plan cannot copy before the region and prefetch a retired
+        # snapshot after it. Opaque callables have no trustworthy write schema.
+        fwd_dummy._hyper_offload_invalidates_inputs = True
+
+        self.enter_opaque_region()
+        try:
+            # Opaque functions hide their write schema. Conservatively invalidate
+            # snapshots of shadow inputs before passing raw views to the boundary.
+            for value in tree_flatten((args, kwargs))[0]:
+                if isinstance(value, ShadowTensor):
+                    value._buffer.prepare_for_write()
+            self.on_op_begin(fwd_dummy, args, kwargs)
+
+            # Inject a dummy tensor to ensure backward graph continuity
+            dummy = torch.zeros(1, requires_grad=True)
+            flat_args, spec_args = tree_flatten((args, kwargs))
+            backward_inputs = tuple(value for value in flat_args if isinstance(value, torch.Tensor)) \
+                if track_backward_inputs else ()
+
+            # Boundary 1: Wrap inputs to delay backward virtual step exit
+            out_start = OpaqueRegionStart.apply(self, func_name, dummy, *flat_args)
+            dummy_out = out_start[0]
+            flat_args_out = out_start[1:]
+
+            args_out, kwargs_out = tree_unflatten(flat_args_out, spec_args)
+
+            result = fn(*args_out, **kwargs_out)
+
+            # Lifecycle: After op — record trace with RAW tensors.
+            self.on_op_end(result)
+
+            # Boundary 2: Wrap outputs inside autograd (shadowing must
+            # happen inside the autograd Function for the engine to
+            # correctly link ShadowTensor subclasses into the graph).
+            flat_res, spec_res = tree_flatten(result)
+            out_end = OpaqueRegionEnd.apply(self, func_name, backward_inputs, dummy_out, *flat_res)
+            result_unflat = tree_unflatten(out_end, spec_res)
+        finally:
+            self.exit_opaque_region()
+
+        return result_unflat
+
+    # ------------------------------------------------------------------
+    # Dispatch (template method)
+    # ------------------------------------------------------------------
+
+    def dispatch(self, func, args, kwargs):
+        """Dispatch *func* with *args*/*kwargs*.
+
+        When the executor is inside an opaque region (e.g. executing the
+        internals of a virtual op), *func* is called directly,
+        **skipping** the lifecycle hooks
+        (:meth:`on_op_begin` / :meth:`on_op_end`) since those
+        boundaries are managed by ``OpaqueRegionStart`` / ``OpaqueRegionEnd``.
+
+        Otherwise the standard slow-path is taken:
+
+        1. :meth:`on_op_begin` — pre-actions (prefetch, etc.).
+        2. ``func(*args, **kwargs)`` — raw execution.
+        3. :meth:`on_op_end` — trace recording, post-actions **and**
+           :class:`ShadowTensor` wrapping (single pass).
+        """
+        if self.in_opaque_region:
+            return func(*args, **kwargs)
+
+        state = self._thread_state
+        nested = getattr(state, "dispatch_depth", 0)
+        saved = dict(vars(state)) if nested else None
+        state.dispatch_depth = nested + 1
+        leases = [value.storage_id for value in tree_flatten((args, kwargs))[0]
+                  if isinstance(value, ShadowTensor)]
+        with self._dispatch_lock:
+            self._input_leases.update(leases)
+        completed = False
+        try:
+            with self._dispatch_lock:
+                self.on_op_begin(func, args, kwargs)
+            result = func(*args, **kwargs)
+            with self._dispatch_lock:
+                result = self.on_op_end(result)
+                record_access = getattr(self.residency_manager, "record_access", None)
+                if record_access is not None:
+                    record_access(set(leases) | {
+                        value.storage_id for value in tree_flatten(result)[0]
+                        if isinstance(value, ShadowTensor)
+                    })
+                completed = True
+                return result
+        finally:
+            with self._dispatch_lock:
+                self._input_leases.subtract(leases)
+                for sid in leases:
+                    if self._input_leases.get(sid) == 0:
+                        self._input_leases.pop(sid, None)
+                if completed:
+                    self.after_dispatch()
+            if saved is not None:
+                vars(state).clear()
+                vars(state).update(saved)
+            else:
+                state.dispatch_depth = 0
+                self._last_args = self._last_kwargs = self._last_flat_inputs = None
+
+    def after_dispatch(self) -> None:
+        """Hook for executors that retire sources after input leases drop."""
+
+    # ------------------------------------------------------------------
+    # Lifecycle hooks
+    # ------------------------------------------------------------------
+
+    def on_op_begin(self, func, args, kwargs) -> None:
+        """Lifecycle callback before the operator is executed.
+
+        Caches *func*, *args*, *kwargs* so that :meth:`on_op_end`
+        can access them via ``self._last_func`` etc.  Subclasses that
+        override this method **must** call ``super().on_op_begin(...)``
+        to maintain the cache.
+        """
+        self._validate_input_ownership(args, kwargs)
+        self._last_func = func
+        self._last_args = args
+        self._last_kwargs = kwargs
+        self._last_flat_inputs = tree_flatten((args, kwargs))
+        self.op_idx += 1
+
+    def _validate_input_ownership(self, args, kwargs):
+        """Foreign logical IDs must not enter another session's residency plan."""
+        pool = getattr(self.residency_manager, "_host_pool", None)
+        if pool is None:
+            return
+        for tensor in tree_flatten((args, kwargs))[0]:
+            if isinstance(tensor, ShadowTensor) and tensor._buffer.host_pool is not pool:
+                raise RuntimeError(
+                    "foreign ShadowTensor belongs to another session; clone it outside the session first"
+                )
+
+    @abstractmethod
+    def on_op_end(self, result) -> Any:
+        """Lifecycle callback after the operator is executed.
+
+        Responsible for trace recording, phase-specific post-actions,
+        **and** shadow wrapping.  Must return the (possibly shadowed)
+        result tree so that :meth:`dispatch` can return it directly.
+
+        The op's function and arguments are available via
+        ``self._last_func``, ``self._last_args``, ``self._last_kwargs``
+        (cached by :meth:`on_op_begin`).
+
+        Subclasses should call :meth:`apply_shadows` with the bindings
+        they have already computed (e.g. from the tracker or the guide)
+        to avoid redundant traversal.
+        """
+
+    def apply_shadows(self, result: Any, bindings: dict[int, int]) -> Any:
+        """Replace result tensors with ShadowTensor instances per an explicit bindings map.
+
+        Subclasses that have already computed the ``leaf_index → sid``
+        mapping (e.g. during trace recording) pass it here to avoid a
+        redundant second traversal and SID re-resolution.
+
+        Caches *bindings* in ``_last_output_bindings`` for use by autograd
+        boundaries (:class:`OpaqueRegionEnd`) that need to shadow outputs
+        after :meth:`on_op_end` has already returned.
+
+        Args:
+            result: The raw output pytree.
+            bindings: Mapping ``leaf_index → storage_id``.  Only leaves
+                whose index appears in the map are shadowed.
+
+        Returns:
+            A pytree of the same structure as *result* with eligible
+            tensors replaced by :class:`ShadowTensor`.
+
+        """
+        self._validate_input_ownership((result,), {})
+        if not bindings:
+            self._last_output_bindings = bindings
+            return result
+        leaves, tree_spec = tree_flatten(result)
+        shadowed = list(leaves)
+        for idx, leaf in enumerate(leaves):
+            if idx in bindings and isinstance(leaf, torch.Tensor):
+                shadowed[idx] = self.make_shadow(bindings[idx], leaf)
+        result = tree_unflatten(shadowed, tree_spec)
+        self._last_output_bindings = bindings
+        return result
+
+    # ------------------------------------------------------------------
+    # Orchestration helper (output wrapping)
+    # ------------------------------------------------------------------
+
+    @property
+    def retained_sids(self) -> set[int]:
+        """Return the set of storage IDs that still have alive shadows."""
+        tracked = {sid for sid, shadows in self._alive_shadows.items() if shadows}
+        return tracked | getattr(self.residency_manager, "retained_sids", set())
+
+    def make_shadow(self, storage_id: int, tensor: torch.Tensor) -> Any:
+        """Register physical storage, create shadow, and track logically.
+
+        Composes:
+        #. :meth:`ResidencyManager.bind` — physical registration.
+        #. :class:`ShadowTensor` construction.
+        #. Tracking in ``_alive_shadows`` for ``retained_sids``.
+
+        Args:
+            storage_id: Physical storage ID.
+            tensor: The device-resident tensor to shadow.
+
+        Returns:
+            The original *tensor* replaced by a :class:`ShadowTensor`,
+            or the same shadow updated in-place for mutation.
+
+        """
+        with torch.utils._python_dispatch._disable_current_modes():  # pylint: disable=protected-access
+            if isinstance(tensor, ShadowTensor):
+                return tensor
+
+            buffer = self.residency_manager.bind(storage_id, tensor)
+            shadow = ShadowTensor(tensor, buffer, storage_id)
+            self._alive_shadows[storage_id].add(shadow)
+            return shadow
+
+    def reset(self) -> None:
+        """Reset per-cycle state before a new pass."""
+        self._thread_state = local()
+        self.sequence_counter = -1
+        self._input_leases.clear()
+        self._retirement_queue = deque()
+        self._generation += 1
+        self._session_active = False
+        self._opaque_depth = 0
+        self.op_idx = -1
+        self._last_func = None
+        self._last_args = None
+        self._last_kwargs = None
+        self._last_output_bindings = None
+        self.residency_manager.clear_runtime(retained_sids=self.retained_sids)
+        self._alive_shadows.clear()

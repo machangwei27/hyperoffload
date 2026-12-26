@@ -1,0 +1,6 @@
+sharding_size: 2
+reshard_after_forward: true
+param_dtype: bf16
+reduce_dtype: fp32
+cast_forward_inputs: true
+offload_to_cpu: false
