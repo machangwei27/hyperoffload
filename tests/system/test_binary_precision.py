@@ -10,6 +10,7 @@ import torch
 from hyper_offload import (
     AllocationConfig,
     AllocationSession,
+    AllocatorSchedule,
     DevicePoolConfig,
     OffloadConfig,
     TraceSession,
@@ -105,3 +106,56 @@ def test_trace_replay_offload_is_bitwise_identical_to_plain_training():
         if allocation is not None:
             allocation.close()
         session.close()
+
+
+@pytest.mark.skipif(
+    not (hasattr(torch, "npu") and torch.npu.is_available()),
+    reason="requires an NPU accelerator",
+)
+def test_allocator_pool_is_bitwise_identical_to_plain_training():
+    """Allocator reclaim/pooling must not change eager tensor values."""
+    torch.manual_seed(20261229)
+    device = torch.device("npu")
+    reference = torch.nn.Sequential(
+        torch.nn.Linear(1024, 1024),
+        torch.nn.GELU(),
+        torch.nn.Linear(1024, 1024),
+    ).to(device)
+    candidate = deepcopy(reference)
+    inputs = torch.randn(64, 1024, device=device)
+
+    ref_input = inputs.detach().clone().requires_grad_()
+    ref_output = reference(ref_input)
+    ref_loss = ref_output.square().mean()
+    ref_loss.backward()
+    ref_grads = [parameter.grad.detach().clone() for parameter in reference.parameters()]
+    ref_input_grad = ref_input.grad.detach().clone()
+
+    wrapped = AllocatorSchedule(
+        candidate,
+        AllocationConfig(
+            enabled=True,
+            device=device,
+            max_preallocate_mb=64,
+            min_bytes=1 << 16,
+        ),
+    )
+    try:
+        # First call captures only the eager allocation trace.
+        warm_input = inputs.detach().clone().requires_grad_()
+        warm_output = wrapped(warm_input)
+        warm_output.square().mean().backward()
+        candidate.zero_grad(set_to_none=True)
+
+        replay_input = inputs.detach().clone().requires_grad_()
+        replay_output = wrapped(replay_input)
+        replay_loss = replay_output.square().mean()
+        replay_loss.backward()
+
+        _assert_equal(replay_output, ref_output, "output")
+        _assert_equal(replay_loss, ref_loss, "loss")
+        _assert_equal(replay_input.grad, ref_input_grad, "input gradient")
+        for index, parameter in enumerate(candidate.parameters()):
+            _assert_equal(parameter.grad, ref_grads[index], f"parameter gradient {index}")
+    finally:
+        wrapped.close()

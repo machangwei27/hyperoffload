@@ -24,7 +24,12 @@ schedule to hide transfer latency.
 from . import _patch_accelerator
 
 from .api.config import DevicePoolConfig, OffloadConfig
-from .api.allocation import AllocationConfig, AllocationSession
+from .api.allocation import (
+    AllocationConfig,
+    AllocationSession,
+    AllocatorSchedule,
+    wrap_allocator_schedule,
+)
 from .api.opaque import skip_offload
 from .api.session import OffloadSession, TraceSession
 from .api.saved import SavedTensorSession
@@ -42,6 +47,8 @@ __all__ = [
     "DevicePoolConfig",
     "AllocationConfig",
     "AllocationSession",
+    "AllocatorSchedule",
+    "wrap_allocator_schedule",
     "AllocationBucket",
     "AllocationPlan",
     "build_allocation_plan",

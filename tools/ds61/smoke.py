@@ -10,7 +10,13 @@ from pathlib import Path
 import original
 import torch
 
-from hyper_offload import OffloadConfig, SavedTensorSession, calibrate_bandwidth
+from hyper_offload import (
+    AllocationConfig,
+    AllocatorSchedule,
+    OffloadConfig,
+    SavedTensorSession,
+    calibrate_bandwidth,
+)
 from hyper_offload.integrations.mindspeed import install
 from hyper_offload.integrations.checkpoint import expose_checkpoint_inputs
 
@@ -91,6 +97,33 @@ class MeasuredSaved(SavedTensorSession):
         return result
 
 
+class AllocatorScheduleFactory:
+    """Patch the schedule factory without installing activation offload."""
+
+    def __init__(self, target, allocation_config):
+        self.target = target
+        self.original = target.get_forward_backward_func
+        self.config = allocation_config
+        self.schedules = []
+        self._wrapped_by_id = {}
+
+    def __call__(self, *args, **kwargs):
+        schedule = self.original(*args, **kwargs)
+        cached = self._wrapped_by_id.get(id(schedule))
+        if cached is not None and cached.schedule is schedule:
+            return cached
+        wrapped = AllocatorSchedule(schedule, self.config)
+        self.schedules.append(wrapped)
+        self._wrapped_by_id[id(schedule)] = wrapped
+        return wrapped
+
+    def close(self):
+        if self.target.get_forward_backward_func is self:
+            self.target.get_forward_backward_func = self.original
+        for schedule in self.schedules:
+            schedule.close()
+
+
 def main():
     opts = json.loads(Path("/work/experiment.json").read_text())
     allocator = os.environ["PYTORCH_NPU_ALLOC_CONF"]
@@ -105,6 +138,27 @@ def main():
         diagnose()
     if opts["mode"] == "plain":
         return original.main()
+    if opts["mode"] == "plain_trace_pool":
+        from megatron.training import training
+
+        factory = AllocatorScheduleFactory(
+            training,
+            AllocationConfig(
+                enabled=True,
+                max_preallocate_mb=opts.get("alloc_mib", 2048),
+                min_bytes=opts["min_mib"] << 20,
+                # Keep model and activation allocations in the same NPU
+                # caching allocator. A separate torch_npu MemPool duplicates
+                # the model's already-reserved blocks on a 60 GiB card.
+                use_mem_pool=False,
+                best_effort=False,
+            ),
+        )
+        training.get_forward_backward_func = factory
+        try:
+            return original.main()
+        finally:
+            factory.close()
     config = OffloadConfig(max_resident_activation_mb=opts["prefetch_mib"],
                            max_offload_activation_mb=opts["host_gib"] * 1024)
     factory = partial(MeasuredSaved, min_bytes=opts["min_mib"] << 20, trace_transfers=opts["profile"])

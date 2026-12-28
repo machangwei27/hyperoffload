@@ -113,6 +113,39 @@ trace 还可以用于尝试预热显存 allocator，降低 replay 中首次申�
 卸载计划；只有显式设置 `enabled=True` 才会申请临时块并释放给 caching allocator。
 Ascend 上还可以设置 `use_mem_pool=True`，将 replay 分配路由到独立的 `torch_npu` memory pool。
 
+如果这次运行不需要开启激活卸载，可以使用独立的 `AllocatorSchedule`。
+它只在第一次调用时做 eager trace，之后普通执行都在显存池中进行，不创建
+residency action，也不会产生 D2H/H2D 搬运：
+
+```python
+from hyper_offload import AllocationConfig, AllocatorSchedule
+
+schedule = AllocatorSchedule(
+    train_step,
+    AllocationConfig(
+        enabled=True,
+        use_mem_pool=False,
+        max_preallocate_mb=2048,
+        min_bytes=1 << 20,
+        reclaim_virtual_cache=True,
+    ),
+)
+with schedule:
+    schedule(model, batch)  # 只做 eager trace
+    schedule(model, batch)  # 普通执行，使用显存池
+```
+
+显存池只在每次稳态调用期间激活，因此框架初始化或销毁阶段仍可以在外部调用
+`empty_cache`。trace 只用于估计并发 storage，动态控制流仍走原始 eager 路径，不会被
+静态图重放。
+
+`reclaim_virtual_cache=True` 是 Ascend 上的默认值。它在分配算子前解除未使用的虚拟地址
+段映射，同时保留物理块，针对 allocator 引起的计算流等待；不会释放 live tensor，也不会
+改变算子顺序。设置为 `False` 可以做只比较预留块的 A/B 实验。
+
+`use_mem_pool=True` 会切换到独立的 `torch_npu.MemPool`。如果模型参数已经占满大部分显存，
+该独立池会与默认 allocator 同时保留缓存，可能增加显存占用；通用基线建议保持 `False`。
+
 ```python
 from hyper_offload import AllocationConfig, AllocationSession
 
@@ -405,6 +438,44 @@ ownership or the residency schedule and only allocates temporary blocks when
 
 On Ascend, `use_mem_pool=True` additionally routes replay allocations through
 an independent `torch_npu` memory pool.
+
+For a run that must not enable activation offload, use the independent
+`AllocatorSchedule`. It traces the first call, primes the allocator pool, and
+executes later calls normally; no residency action, D2H/H2D transfer, or
+offload plan is installed:
+
+```python
+from hyper_offload import AllocationConfig, AllocatorSchedule
+
+schedule = AllocatorSchedule(
+    train_step,
+    AllocationConfig(
+        enabled=True,
+        use_mem_pool=False,
+        max_preallocate_mb=2048,
+        min_bytes=1 << 20,
+        reclaim_virtual_cache=True,
+    ),
+)
+with schedule:
+    schedule(model, batch)  # eager trace only
+    schedule(model, batch)  # ordinary execution from the allocator pool
+```
+
+The pool is scoped to each steady-state call, so framework setup and teardown
+code can still call `empty_cache` outside the model call. The trace is used
+only to estimate concurrent storage demand; dynamic control flow remains on
+the original eager path and is not replayed from a static graph.
+
+On Ascend, `reclaim_virtual_cache=True` is enabled by default. It unmaps
+inactive virtual-address segments before allocation operations while retaining
+physical blocks, targeting allocator-induced stream waits without changing
+live tensor ownership or operator ordering. Disable it only for an allocator-
+only A/B test.
+
+`use_mem_pool=True` switches to a separate `torch_npu.MemPool`. When model
+parameters already reserve most device memory, that pool can retain a second
+cache and cause OOM; keep it `False` for the general baseline path.
 
 ```python
 from hyper_offload import AllocationConfig, AllocationSession
