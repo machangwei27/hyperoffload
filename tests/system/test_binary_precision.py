@@ -10,6 +10,7 @@ import torch
 from hyper_offload import (
     AllocationConfig,
     AllocationSession,
+    DevicePoolConfig,
     OffloadConfig,
     TraceSession,
     TransferProfile,
@@ -54,6 +55,7 @@ def test_trace_replay_offload_is_bitwise_identical_to_plain_training():
         max_resident_activation_mb=1,
         max_offload_activation_mb=1024,
         transfer_profile=TransferProfile(((32 << 20, 1.0, 1.0),)),
+        device_pool=DevicePoolConfig(enabled=True, max_cached_mb=128),
     )
     session = TraceSession(config)
     allocation = None
