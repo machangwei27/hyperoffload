@@ -15,10 +15,13 @@
 """Runtime utilities for memory management."""
 
 from .residency import PhysicalBuffer, ResidencyManager
+from .device_memory import DeviceMemoryPool, ReuseFence
 from .timer import DeviceTimer
 
 __all__ = [
     "PhysicalBuffer",
     "ResidencyManager",
+    "DeviceMemoryPool",
+    "ReuseFence",
     "DeviceTimer",
 ]

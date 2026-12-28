@@ -28,6 +28,24 @@ if TYPE_CHECKING:
 
 
 @dataclass
+class DevicePoolConfig:
+    """Configuration for reusable device-side transfer buffers."""
+
+    enabled: bool = False
+    max_cached_mb: int = 0
+
+    def __post_init__(self):
+        if not isinstance(self.enabled, bool):
+            raise TypeError("enabled must be a boolean")
+        if isinstance(self.max_cached_mb, bool) or not isinstance(self.max_cached_mb, int):
+            raise TypeError("max_cached_mb must be an integer")
+        if self.max_cached_mb < 0:
+            raise ValueError("max_cached_mb must be nonnegative")
+        if self.enabled and self.max_cached_mb == 0:
+            raise ValueError("max_cached_mb must be positive when device pool is enabled")
+
+
+@dataclass
 class OffloadConfig:
     """Configuration for the offload system.
 
@@ -46,6 +64,7 @@ class OffloadConfig:
         transfer_profile: Calibrated copy costs for bandwidth-aware planning.
         expose_checkpoint_inputs: Make non-reentrant checkpoint inputs visible
             to saved-tensor hooks in the framework integration.
+        device_pool: Optional reusable device-buffer pool for transfer lifetimes.
 
     """
 
@@ -58,6 +77,7 @@ class OffloadConfig:
     fast_replay: bool = False
     transfer_profile: TransferProfile | None = None
     expose_checkpoint_inputs: bool = False
+    device_pool: DevicePoolConfig | None = None
 
     def __post_init__(self):
         if self.transfer_profile is not None and not isinstance(self.transfer_profile, TransferProfile):
@@ -74,6 +94,8 @@ class OffloadConfig:
             raise TypeError('fast_replay must be a boolean')
         if not isinstance(self.expose_checkpoint_inputs, bool):
             raise TypeError('expose_checkpoint_inputs must be a boolean')
+        if self.device_pool is not None and not isinstance(self.device_pool, DevicePoolConfig):
+            raise TypeError("device_pool must be a DevicePoolConfig or None")
         for name in ("max_resident_activation_mb", "max_offload_activation_mb"):
             value = getattr(self, name)
             if isinstance(value, bool):

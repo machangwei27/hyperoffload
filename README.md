@@ -108,8 +108,8 @@ finally:
 
 ### 分配器预热
 
-trace 还可以用于预热显存 allocator，减少 replay 中首次申请大块显存时的查找、扩展和
-碎片整理等待。它是与 HyperOffload 并行的可选 context，不改 tensor 所有权，也不改
+trace 还可以用于尝试预热显存 allocator，降低 replay 中首次申请大块显存时的查找、扩展和
+碎片整理开销。它不能保证消除计算流空泡，是与 HyperOffload 并行的可选 context，不改 tensor 所有权，也不改
 卸载计划；只有显式设置 `enabled=True` 才会申请临时块并释放给 caching allocator。
 Ascend 上还可以设置 `use_mem_pool=True`，将 replay 分配路由到独立的 `torch_npu` memory pool。
 
@@ -142,6 +142,25 @@ plugin = install(
 
 这只覆盖 trace 中可见的 activation storage，不能替代算子 workspace 或框架通信 buffer
 的分配；`max_preallocate_mb` 应根据空闲显存设置，避免预热本身造成 OOM。
+
+### 设备显存池
+
+如果 profile 显示空泡来自卸载 buffer 的重复设备端分配，可以启用设备显存池。它在
+`copy_h2d` 重新加载时复用之前释放的同尺寸 `uint8` buffer，并使用 copy/compute stream
+的 event 作为复用栅栏。它不改变 trace、卸载计划或 tensor 的 alias 语义；如果空泡来自
+H2D/D2H 传输等待，显存池本身不能替代预取调度优化。
+
+```python
+from hyper_offload import DevicePoolConfig, OffloadConfig
+
+config = OffloadConfig(
+    max_resident_activation_mb=24576,
+    device_pool=DevicePoolConfig(enabled=True, max_cached_mb=2048),
+)
+```
+
+`max_cached_mb` 只限制池中闲置 buffer 的总量，默认关闭。它和上面的 allocator 预热是
+两个独立机制；预热不会把临时 allocation 变成设备显存池中的可复用 activation buffer。
 
 ## Native Autograd Saved Tensors
 
@@ -377,9 +396,10 @@ default PeakPlanner behavior.
 
 ### Allocator warmup
 
-The trace can also prime the device allocator to reduce search, expansion, and
-fragmentation waits when replay first requests large activation blocks. This is
-an optional context parallel to HyperOffload; it does not change tensor
+The trace can also try to prime the device allocator to reduce search,
+expansion, and fragmentation overhead when replay first requests large
+activation blocks. It does not guarantee that compute-stream bubbles disappear.
+This is an optional context parallel to HyperOffload; it does not change tensor
 ownership or the residency schedule and only allocates temporary blocks when
 `enabled=True`.
 
@@ -417,6 +437,28 @@ plugin = install(
 This covers activation storage visible in the trace, not opaque operator
 workspaces or framework communication buffers. Set `max_preallocate_mb` from
 available device memory so allocator warmup itself cannot cause OOM.
+
+### Device buffer pool
+
+When profiling attributes bubbles to repeated device allocations for offload
+buffers, enable the device pool. H2D restores then reuse exact-sized `uint8`
+buffers returned by earlier releases, guarded by copy/compute stream events.
+The pool does not alter the trace, residency schedule, or tensor aliasing. It
+cannot replace prefetch scheduling when the bubble is caused by H2D/D2H wait
+time rather than allocator work.
+
+```python
+from hyper_offload import DevicePoolConfig, OffloadConfig
+
+config = OffloadConfig(
+    max_resident_activation_mb=24576,
+    device_pool=DevicePoolConfig(enabled=True, max_cached_mb=2048),
+)
+```
+
+`max_cached_mb` limits idle buffers retained by the pool and the feature is
+disabled by default. It is independent from allocator warmup: warmup's
+temporary allocation does not become a reusable offload buffer.
 
 ### Saved tensors
 

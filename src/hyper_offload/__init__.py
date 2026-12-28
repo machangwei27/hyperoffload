@@ -23,7 +23,7 @@ schedule to hide transfer latency.
 # This must be imported before any module that references ``torch.accelerator``.
 from . import _patch_accelerator
 
-from .api.config import OffloadConfig
+from .api.config import DevicePoolConfig, OffloadConfig
 from .api.allocation import AllocationConfig, AllocationSession
 from .api.opaque import skip_offload
 from .api.session import OffloadSession, TraceSession
@@ -39,6 +39,7 @@ __version__ = "0.2.0"
 
 __all__ = [
     "OffloadConfig",
+    "DevicePoolConfig",
     "AllocationConfig",
     "AllocationSession",
     "AllocationBucket",

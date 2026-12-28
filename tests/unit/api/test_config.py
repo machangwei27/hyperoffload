@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import unittest
 
-from hyper_offload.api.config import OffloadConfig
+from hyper_offload.api.config import DevicePoolConfig, OffloadConfig
 
 
 class TestOffloadConfig(unittest.TestCase):
@@ -30,6 +30,16 @@ class TestOffloadConfig(unittest.TestCase):
         self.assertEqual(config.max_resident_activation_mb, 1024)
         self.assertEqual(config.max_offload_activation_mb, 65536)
         self.assertIsNone(config.planner)
+        self.assertIsNone(config.device_pool)
+
+    def test_device_pool_config_is_opt_in(self) -> None:
+        config = OffloadConfig(device_pool=DevicePoolConfig(enabled=True, max_cached_mb=1))
+        self.assertTrue(config.device_pool.enabled)
+        self.assertEqual(config.device_pool.max_cached_mb, 1)
+
+    def test_device_pool_requires_positive_limit_when_enabled(self) -> None:
+        with self.assertRaises(ValueError):
+            DevicePoolConfig(enabled=True)
 
     def test_custom_max_resident(self) -> None:
         """Custom max_resident_activation_mb should be reflected."""

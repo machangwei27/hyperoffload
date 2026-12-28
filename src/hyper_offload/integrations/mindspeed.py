@@ -117,6 +117,10 @@ class OffloadedSchedule:
                     self.allocation_session = None
             if self.session is not None:
                 try:
+                    if os.environ.get("HYPER_OFFLOAD_DEBUG_TRACE"):
+                        stats = getattr(self.session.residency_manager, "device_pool_stats", None)
+                        if stats is not None:
+                            logger.warning("HyperOffload device pool: %s", stats)
                     self.session.close()
                 except Exception as failure:  # noqa: BLE001
                     if error is None:

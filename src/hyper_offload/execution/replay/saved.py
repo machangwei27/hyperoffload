@@ -65,7 +65,12 @@ class SavedTensorReplayExecutor(BaseExecutor):
     def finish(self) -> None:
         """SavedTensorSession owns transfer synchronization on context exit."""
         if os.environ.get("HYPER_OFFLOAD_DEBUG_TRACE"):
-            logger.warning("SavedTensorReplay transfers: %s", self._saved.stats)
+            pool = self._saved.device_pool
+            logger.warning(
+                "SavedTensorReplay transfers: %s device_pool=%s",
+                self._saved.stats,
+                None if pool is None else pool.stats,
+            )
 
     @property
     def stats(self) -> dict:

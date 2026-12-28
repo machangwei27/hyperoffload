@@ -26,11 +26,12 @@ from unittest.mock import patch
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from hyper_offload.execution.tensor import ShadowTensor
+from hyper_offload.runtime.device_memory import DeviceMemoryPool
 from hyper_offload.runtime.residency import (
     PhysicalBuffer,
     ResidencyManager,
 )
-from hyper_offload.execution.tensor import ShadowTensor
 
 # ---------------------------------------------------------------------------
 # Mock helpers for CPU-only testing
@@ -441,6 +442,20 @@ class TestResidencyManagerTransitions(unittest.TestCase):
         self.manager.copy_h2d(1)
         buf = self.manager._residency[1]  # pylint: disable=protected-access
         self.assertIsNotNone(buf.device_buffer)
+
+    def test_device_pool_reuses_released_transfer_buffer(self) -> None:
+        manager = ResidencyManager(
+            max_host_bytes=1024 * 1024,
+            device_pool=DeviceMemoryPool(1024),
+        )
+        source = torch.arange(16, dtype=torch.uint8)
+        manager.bind(1, source)
+        manager.copy_d2h(1)
+        original_ptr = source.data_ptr()
+        manager.release_device(1)
+        manager.copy_h2d(1)
+        assert manager._residency[1].device_buffer.data_ptr() == original_ptr
+        assert manager.device_pool_stats["hits"] == 1
 
     def test_copy_h2d_raises_on_unregistered_sid(self) -> None:
         with self.assertRaises(RuntimeError):

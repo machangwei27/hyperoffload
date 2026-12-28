@@ -28,8 +28,13 @@ from functools import wraps
 import torch
 from torch.utils._python_dispatch import _disable_current_modes
 
+from hyper_offload.compression.transport import (
+    HostEncoding,
+    TransferContext,
+    TransferNode,
+)
+from hyper_offload.runtime.device_memory import DeviceMemoryPool, ReuseFence
 from hyper_offload.runtime.pinned_memory import PinnedMemoryPool
-from hyper_offload.compression.transport import HostEncoding, TransferContext, TransferNode
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +103,9 @@ class PhysicalBuffer:
     host_pool_ref: weakref.ReferenceType | None = None
     """Do not retain a session's entire cache through one surviving output."""
 
+    device_pool_ref: weakref.ReferenceType | None = None
+    """Optional reusable device-buffer pool owned by the residency manager."""
+
     host_encoding: HostEncoding | None = None
     logical_nbytes: int = 0
     storage_dtype: torch.dtype | None = None
@@ -105,6 +113,10 @@ class PhysicalBuffer:
     @property
     def host_pool(self):
         return self.host_pool_ref() if self.host_pool_ref is not None else None
+
+    @property
+    def device_pool(self):
+        return self.device_pool_ref() if self.device_pool_ref is not None else None
 
     shadows: weakref.WeakSet = field(default_factory=weakref.WeakSet, repr=False, compare=False)
     """Live aliases, including views created outside the dispatch session."""
@@ -164,7 +176,11 @@ class PhysicalBuffer:
                     self.host_event = None
 
                 size_bytes = self.host_buffer.numel()
-                dev_bytes = torch.empty(size_bytes, dtype=torch.uint8, device=self.device)
+                pool = self.device_pool
+                if pool is not None:
+                    dev_bytes = pool.acquire(size_bytes, self.device)
+                else:
+                    dev_bytes = torch.empty(size_bytes, dtype=torch.uint8, device=self.device)
                 dev_bytes.copy_(self.host_buffer, non_blocking=False)
                 self.device_buffer = dev_bytes
                 self.device_copy_stream_recorded = False
@@ -239,11 +255,13 @@ class ResidencyManager:
         codec=None,
         prefetch_on_copy_stream: bool = False,
         defer_h2d_release: bool = False,
+        device_pool: DeviceMemoryPool | None = None,
     ) -> None:
         self._copy_stream = None
         self.prefetch_on_copy_stream = prefetch_on_copy_stream
         self.defer_h2d_release = defer_h2d_release
         self._host_pool = PinnedMemoryPool(max_host_bytes, allow_pageable_fallback)
+        self._device_pool = device_pool
         self._residency: dict[int, PhysicalBuffer] = {}
         self._codec = codec
         self._transfer_node = None
@@ -336,7 +354,10 @@ class ResidencyManager:
         dev_view = torch.empty(0, dtype=torch.uint8, device=tensor.device)
         dev_view.set_(storage, 0, (storage.size(),), (1,))
         if sid not in self._residency:
-            self._residency[sid] = PhysicalBuffer(host_pool_ref=weakref.ref(self._host_pool))
+            self._residency[sid] = PhysicalBuffer(
+                host_pool_ref=weakref.ref(self._host_pool),
+                device_pool_ref=(weakref.ref(self._device_pool) if self._device_pool is not None else None),
+            )
         buffer = self._residency[sid]
         old_storage = buffer.device_buffer.untyped_storage() if buffer.device_buffer is not None else None
         if old_storage is None or old_storage._cdata != storage._cdata:
@@ -522,7 +543,14 @@ class ResidencyManager:
         copy_owned = (
             self.prefetch_on_copy_stream and buffer.host_buffer.is_pinned() and buffer.device == copy_stream.device
         )
-        if copy_owned:
+        pool = self._device_pool
+        if pool is not None:
+            if copy_owned:
+                with copy_stream:
+                    dev_bytes = pool.acquire(size_bytes, buffer.device)
+            else:
+                dev_bytes = pool.acquire(size_bytes, buffer.device)
+        elif copy_owned:
             with copy_stream:
                 dev_bytes = torch.empty(size_bytes, dtype=torch.uint8, device=buffer.device)
         else:
@@ -574,6 +602,23 @@ class ResidencyManager:
     # Release helpers
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _device_reuse_fence(buffer: PhysicalBuffer):
+        """Capture copy and consumer stream work before returning a buffer."""
+        fences = [buffer.device_event, buffer.host_event]
+        device = buffer.device
+        if device is not None and device.type in {"cuda", "npu"}:
+            try:
+                event = torch.Event()
+                event.record(torch.accelerator.current_stream())
+                fences.append(event)
+            except (AttributeError, RuntimeError):
+                # Some accelerator test doubles do not implement events. The
+                # backend allocator's record_stream calls still protect them.
+                pass
+        fences = [fence for fence in fences if fence is not None]
+        return ReuseFence(*fences) if fences else None
+
     def release_device(self, sid: int) -> None:
         """Release device-resident bytes for a storage ID.
 
@@ -589,6 +634,9 @@ class ResidencyManager:
         if buffer is None or buffer.device_buffer is None:
             return
 
+        device_tensor = buffer.device_buffer
+        reuse_fence = self._device_reuse_fence(buffer)
+
         if buffer.device_event is not None and not (
             self.defer_h2d_release and buffer.device_copy_stream_recorded
         ):
@@ -603,6 +651,8 @@ class ResidencyManager:
             return
         buffer.device_buffer = None
         buffer.device_copy_stream_recorded = False
+        if self._device_pool is not None:
+            self._device_pool.release(device_tensor, reuse_fence)
         if buffer.host_buffer is None:
             del self._residency[sid]
 
@@ -635,10 +685,14 @@ class ResidencyManager:
         for sid, buffer in list(self._residency.items()):
             if sid in protected_sids or buffer.shadows:
                 continue
+            device_tensor = buffer.device_buffer
+            reuse_fence = self._device_reuse_fence(buffer) if device_tensor is not None else None
             if buffer.device_event is not None:
                 buffer.device_event.synchronize()
             if buffer.host_buffer is not None:
                 self._host_pool.release(buffer.host_buffer, event=buffer.host_reuse_event)
+            if device_tensor is not None and self._device_pool is not None:
+                self._device_pool.release(device_tensor, reuse_fence)
             del self._residency[sid]
 
     # ------------------------------------------------------------------
@@ -653,8 +707,15 @@ class ResidencyManager:
         activations do not cause a device-memory spike during cleanup.
         """
         for sid, buffer in self._residency.items():
-            if retained_sids is None or sid in retained_sids or buffer.shadows:
+            retained = retained_sids is None or sid in retained_sids or buffer.shadows
+            if retained:
                 buffer.device_storage()
+            elif buffer.device_buffer is not None and self._device_pool is not None:
+                device_tensor = buffer.device_buffer
+                self._device_pool.release(
+                    device_tensor, self._device_reuse_fence(buffer)
+                )
+                buffer.device_buffer = None
             if buffer.host_buffer is not None:
                 self._host_pool.release(buffer.host_buffer, event=buffer.host_reuse_event)
                 buffer.host_buffer = None
@@ -662,3 +723,13 @@ class ResidencyManager:
                 buffer.host_access_event = None
                 buffer.host_encoding = None
         self._residency.clear()
+
+    @property
+    def device_pool_stats(self):
+        """Return device-pool counters for profiling and acceptance tests."""
+        return None if self._device_pool is None else dict(self._device_pool.stats)
+
+    def clear_device_pool(self) -> None:
+        """Release idle device buffers owned by this residency manager."""
+        if self._device_pool is not None:
+            self._device_pool.clear()

@@ -29,18 +29,21 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode, _disable_current_modes
 
 from hyper_offload.api.config import OffloadConfig
-from hyper_offload.execution.replay import ReplayExecutor
-from hyper_offload.execution.replay import GraphReplayExecutor
-from hyper_offload.execution.replay import AdaptiveReplayExecutor
-from hyper_offload.execution.replay import SavedTensorReplayExecutor
 from hyper_offload.execution.base import BaseExecutor
 from hyper_offload.execution.graph_lanes import GraphLanes
+from hyper_offload.execution.replay import (
+    AdaptiveReplayExecutor,
+    GraphReplayExecutor,
+    ReplayExecutor,
+    SavedTensorReplayExecutor,
+)
 from hyper_offload.execution.warmup import WarmupExecutor
 from hyper_offload.ir.artifact import TraceArtifact
 from hyper_offload.ir.schedule import ResidencySchedule
 from hyper_offload.planning.peak import PeakResidencyPlanner
 from hyper_offload.planning.validation import validate_schedule
 from hyper_offload.runtime.bandwidth import TransferProfile
+from hyper_offload.runtime.device_memory import DeviceMemoryPool
 from hyper_offload.runtime.residency import ResidencyManager
 
 logger = logging.getLogger(__name__)
@@ -171,10 +174,14 @@ class OffloadSession:
             enable_communication_masking=calibrated,
             transfer_window_scale=1.0 if calibrated else None,
         )
+        device_pool = None
+        if config.device_pool is not None and config.device_pool.enabled:
+            device_pool = DeviceMemoryPool(config.device_pool.max_cached_mb * 1024**2)
         self.residency_manager = ResidencyManager(
             max_host_bytes=config.max_offload_activation_mb * 1024**2,
             codec=config.codec,
             allow_pageable_fallback=True,
+            device_pool=device_pool,
         )
         self.executor: WarmupExecutor | ReplayExecutor = WarmupExecutor(
             residency_manager=self.residency_manager,
@@ -384,8 +391,8 @@ class OffloadSession:
 
     def __enter__(self):
         """Enter the runtime context."""
-        from hyper_offload.api.saved import _active_saved
         from hyper_offload.api.allocation import _active_allocation
+        from hyper_offload.api.saved import _active_saved
 
         if self._closed:
             raise RuntimeError("OffloadSession is closed")
@@ -547,6 +554,7 @@ class OffloadSession:
             if self.residency_manager._copy_stream is not None:
                 self.residency_manager.sync_all_transfers()
             self.residency_manager._host_pool.clear()
+            self.residency_manager.clear_device_pool()
         except Exception:
             self._cleanup_failed = True
             raise

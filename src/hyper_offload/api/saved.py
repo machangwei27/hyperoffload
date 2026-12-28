@@ -17,6 +17,7 @@ import torch
 
 from hyper_offload.api.config import OffloadConfig
 from hyper_offload.runtime.bandwidth import TransferProfile, calibrate_bandwidth
+from hyper_offload.runtime.device_memory import DeviceMemoryPool, ReuseFence
 from hyper_offload.runtime.pinned_memory import HostBudgetExceeded, PinnedMemoryPool
 
 _active_saved = ContextVar("hyper_offload_saved_session", default=None)
@@ -58,6 +59,9 @@ class SavedTensorSession:
         self.min_bytes = min_bytes
         self.trace_transfers = trace_transfers
         self.pool = PinnedMemoryPool(config.max_offload_activation_mb * 1024**2)
+        self.device_pool = None
+        if config.device_pool is not None and config.device_pool.enabled:
+            self.device_pool = DeviceMemoryPool(config.device_pool.max_cached_mb * 1024**2)
         self._budget = config.max_resident_activation_mb * 1024**2
         self._generation = 0
         self._stream = None
@@ -73,6 +77,8 @@ class SavedTensorSession:
         self.mode = "warmup"
         self.prefetch_enabled = True
         self.stats = {}
+        self._device_allocations = []
+        self._consumer_streams = []
 
     def __enter__(self):
         from hyper_offload.api.session import OffloadSession
@@ -137,7 +143,17 @@ class SavedTensorSession:
 
     def _reload(self, packet):
         with self._stream, self._transfer_range("H2D", packet):
-            restored = packet.host.to(device=packet.device, non_blocking=True)
+            if self.device_pool is None:
+                restored = packet.host.to(device=packet.device, non_blocking=True)
+            else:
+                raw = self.device_pool.acquire(packet.host.nbytes, packet.device)
+                try:
+                    restored = raw.view(packet.host.dtype).view(packet.host.shape)
+                    restored.copy_(packet.host, non_blocking=True)
+                    self._device_allocations.append(raw)
+                except BaseException:
+                    self.device_pool.release(raw)
+                    raise
             event = torch.Event(device=packet.device)
             event.record(self._stream)
         # Count the submitted copy, never the later consumption of a prefetched packet.
@@ -171,6 +187,8 @@ class SavedTensorSession:
             tensor, done = ready if ready is not None else self._reload(saved)
             consumer.wait_event(done)
             tensor.record_stream(consumer)
+            if self.device_pool is not None and all(stream is not consumer for stream in self._consumer_streams):
+                self._consumer_streams.append(consumer)
             if self.mode == "warmup":
                 event = torch.Event(device=saved.device, enable_timing=True)
                 event.record(consumer)
@@ -219,6 +237,18 @@ class SavedTensorSession:
             self._hooks.__exit__(exc_type, exc_value, traceback)
             if self._stream is not None:
                 self._stream.synchronize()
+            if self._device_allocations:
+                fences = []
+                for stream in self._consumer_streams:
+                    try:
+                        event = torch.Event(device=self._device_allocations[0].device)
+                        event.record(stream)
+                        fences.append(event)
+                    except (AttributeError, RuntimeError):
+                        stream.synchronize()
+                fence = ReuseFence(*fences) if fences else None
+                for raw in self._device_allocations:
+                    self.device_pool.release(raw, fence)
             for packet in self._packets:
                 self.pool.release(packet.host)
             if exc_type is None and self.mode == "warmup" and self._reads:
@@ -246,6 +276,8 @@ class SavedTensorSession:
             self._ready.clear()
             self._packets.clear()
             self._events.clear()
+            self._device_allocations.clear()
+            self._consumer_streams.clear()
             self._hooks = None
             _active_saved.reset(self._token)
             self._token = None
@@ -255,4 +287,6 @@ class SavedTensorSession:
         if self._token is not None:
             raise RuntimeError("cannot close an active saved tensor session")
         self.pool.clear()
+        if self.device_pool is not None:
+            self.device_pool.clear()
         self._closed = True
