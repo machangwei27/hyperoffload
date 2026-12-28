@@ -25,7 +25,12 @@ def expose_checkpoint_inputs(model, key="hidden_states", *, cache_ops=()):
     """Adapt existing checkpoint wrappers, preserving the wrapped module's call signature."""
     changed = {}
     try:
-        for layer in model.modules():
+        if model is None:
+            yield 0
+            return
+        models = model if isinstance(model, (tuple, list)) else (model,)
+        layers = (layer for module in models for layer in module.modules())
+        for layer in layers:
             if isinstance(layer, CheckpointWrapper) and layer.checkpoint_impl == CheckpointImpl.NO_REENTRANT:
                 changed[layer] = layer.checkpoint_fn
                 fn = layer.checkpoint_fn

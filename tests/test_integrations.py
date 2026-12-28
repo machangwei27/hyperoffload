@@ -77,6 +77,25 @@ def test_fsdp2_priming_retries_if_initial_schedule_fails():
     wrapper.close()
 
 
+def test_mindspeed_can_expose_checkpoint_inputs_around_each_schedule():
+    model = SimpleNamespace(parameters=lambda: iter(()))
+    schedule = Mock(return_value=7)
+    schedule.__signature__ = inspect.signature(lambda model, *, forward_only=False: None)
+    session = make_session()
+    checkpoint_context = Mock()
+    checkpoint_context.__enter__ = Mock(return_value=0)
+    checkpoint_context.__exit__ = Mock(return_value=False)
+    config = OffloadConfig(expose_checkpoint_inputs=True)
+    with patch.object(mindspeed, "expose_checkpoint_inputs", return_value=checkpoint_context) as expose:
+        wrapper = mindspeed.wrap_schedule(schedule, config, lambda _: session)
+        assert wrapper(model) == 7
+    expose.assert_called_once_with(model)
+    checkpoint_context.__enter__.assert_called_once()
+    checkpoint_context.__exit__.assert_called_once()
+    session.__enter__.assert_called_once()
+    wrapper.close()
+
+
 def test_hyperparallel_attach_uses_existing_context_and_restores_it():
     original = nullcontext()
     trainer = SimpleNamespace(auto_offload_context=original, graph_compiler=None)

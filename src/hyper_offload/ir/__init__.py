@@ -14,6 +14,8 @@
 # ============================================================================
 """Shared intermediate models for tracing, planning, and execution."""
 
+from hyper_offload.ir.allocation import AllocationBucket, AllocationPlan
+from hyper_offload.ir.artifact import TraceArtifact
 from hyper_offload.ir.replay import OpGuide
 from hyper_offload.ir.schedule import (
     ResidencyAction,
@@ -30,6 +32,9 @@ from hyper_offload.ir.trace import (
 __all__ = [
     "AccessKind",
     "ActivationTrace",
+    "AllocationBucket",
+    "AllocationPlan",
+    "TraceArtifact",
     "ResidencyAction",
     "ResidencyActionType",
     "ResidencySchedule",

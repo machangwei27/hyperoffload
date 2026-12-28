@@ -17,5 +17,13 @@
 from .base import ResidencyPlanner
 from .greedy import GreedyResidencyPlanner
 from .peak import PeakResidencyPlanner
+from .allocation import build_allocation_plan
+from .validation import validate_schedule
 
-__all__ = ["GreedyResidencyPlanner", "PeakResidencyPlanner", "ResidencyPlanner"]
+__all__ = [
+    "GreedyResidencyPlanner",
+    "PeakResidencyPlanner",
+    "ResidencyPlanner",
+    "build_allocation_plan",
+    "validate_schedule",
+]

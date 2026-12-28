@@ -66,10 +66,12 @@ class WarmupExecutor(BaseExecutor):
         self,
         residency_manager: ResidencyManager,
         memory_limit_bytes: int,
-        *, transfer_probe_budget=None, transfer_profile=None,
+        *, transfer_probe_budget=None, transfer_profile=None, online_eviction: bool = True,
+        shadow_outputs: bool = True,
     ) -> None:
-        super().__init__(residency_manager)
+        super().__init__(residency_manager, shadow_outputs=shadow_outputs)
         self._memory_limit_bytes = memory_limit_bytes
+        self._online_eviction = online_eviction
         self._transfer_probe_budget = transfer_probe_budget
         self._transfer_profile = transfer_profile
         self._transfer_size_counts = {}
@@ -155,10 +157,24 @@ class WarmupExecutor(BaseExecutor):
         for t in iter_tensors((args, kwargs)):
             if (sid := self._tracker.get_activation_sid(t)) is not None:
                 protected_sids.add(sid)
-        self._enforce_budget(protected_sids)
+        if self._online_eviction:
+            self._enforce_budget(protected_sids)
 
-        self._thread_state.input_signature = signature((args, kwargs))
-        self._thread_state.input_bindings = input_bindings(args, kwargs)
+        # Raw capture is intended to replay dynamic eager structures.  Keep
+        # tensor metadata strict, but do not freeze batch-local Python scalar
+        # values such as MoE split sizes into the replay contract.
+        self._thread_state.input_signature = signature(
+            (args, kwargs), scalar_values=self.shadow_outputs
+        )
+        bindings = input_bindings(args, kwargs)
+        if not self.shadow_outputs:
+            leaves, _ = tree_flatten((args, kwargs))
+            for index, value in enumerate(leaves):
+                if isinstance(value, torch.Tensor):
+                    sid = self._tracker.get_activation_sid(value)
+                    if sid is not None:
+                        bindings[index] = sid
+        self._thread_state.input_bindings = bindings
 
         timer = getattr(self._thread_state, "timer", None)
         # Preserve injected timer-like objects used by integrations and tests;
@@ -235,7 +251,10 @@ class WarmupExecutor(BaseExecutor):
         self._ops[self.op_idx] = op
         self._guide[self.op_idx] = guide
 
-        return self.apply_shadows(result, output_bindings)
+        if self.shadow_outputs:
+            return self.apply_shadows(result, output_bindings)
+        self._last_output_bindings = output_bindings
+        return result
 
     @staticmethod
     def _output_metadata(value: Any) -> tuple | None:

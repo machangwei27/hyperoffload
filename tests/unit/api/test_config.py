@@ -77,3 +77,11 @@ class TestOffloadConfig(unittest.TestCase):
         for limit in (0, -1):
             with self.assertRaisesRegex(ValueError, "positive"):
                 OffloadConfig(max_offload_activation_mb=limit)
+
+    def test_checkpoint_input_exposure_is_opt_in(self) -> None:
+        self.assertFalse(OffloadConfig().expose_checkpoint_inputs)
+        self.assertTrue(OffloadConfig(expose_checkpoint_inputs=True).expose_checkpoint_inputs)
+
+    def test_checkpoint_input_exposure_requires_bool(self) -> None:
+        with self.assertRaisesRegex(TypeError, "expose_checkpoint_inputs"):
+            OffloadConfig(expose_checkpoint_inputs=1)

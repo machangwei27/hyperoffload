@@ -27,6 +27,10 @@ python -m pip install --no-deps -e .
 | --- | --- |
 | `OffloadConfig` | 设备激活预算、Host 预算和规划器配置 |
 | `OffloadSession` | dispatch eager 前向与反向作用域，首轮采集、后续按计划回放 |
+| `TraceSession` | 只采集 eager trace，不选择卸载计划 |
+| `TraceArtifact` / `ResidencySchedule` | agent 使用的 trace、卸载/加载计划 IR |
+| `validate_schedule` | 在 replay 前校验外部计划的 storage 和 op 边界 |
+| `AllocationSession` | 根据 trace 预热 PyTorch/NPU allocator cache，默认关闭 |
 | `SavedTensorSession` | native autograd 保存张量 hook，首步即可 Host 卸载 |
 | `calibrate_bandwidth` | 当前设备的分方向、多包长 pinned-copy 探测 |
 | `OffloadBackend` | `torch.compile` 的 AOTAutograd/FX 后端 |
@@ -34,6 +38,12 @@ python -m pip install --no-deps -e .
 | `skip_offload` | eager opaque 区域和编译图边界 |
 | `integrations.mindspeed.install` | 接入 Megatron 完整前反向 schedule |
 | `integrations.hyperparallel.attach` | 自动接入 trainer 的 eager 上下文或 GraphCompiler 联合图 |
+
+解耦的 eager trace 默认不把动态图的保存/消费顺序当作 replay 游标。
+在 MindSpeed schedule 中设置 `OffloadConfig(expose_checkpoint_inputs=True)` 后，
+非重入 checkpoint 的输入会在每次 schedule 调用期间临时暴露给 native autograd hooks；
+TraceSession 只提供事实，SavedTensor replay 依据实际 pack/unpack 事件执行卸载和预取，
+不会要求网络手工添加 `skip_offload`。
 
 eager 与 FX 共享 `OffloadConfig`、storage 生命周期 IR 和 Peak 规划器。
 eager 从实际执行中采集 trace，FX 从静态图元数据建立 trace。
@@ -64,6 +74,60 @@ finally:
 ```
 
 当前 eager 路径需要 CUDA 或 Ascend NPU。首次采集使用同步计时，性能测量应排除该轮。
+
+### Agent 规划路径
+
+需要把 trace 和卸载策略分开时，使用 `TraceSession`。agent 只接收
+`TraceArtifact.trace` 并返回 `ResidencySchedule`；trace 阶段不做在线 eviction，replay 仍由 HyperOffload
+负责执行算子、校验 metadata/alias，并在非法计划时显式报错。
+
+```python
+from hyper_offload import (
+    OffloadConfig, OffloadSession, ResidencySchedule, TraceSession,
+)
+
+with TraceSession(OffloadConfig(max_resident_activation_mb=256)) as capture:
+    loss = criterion(model(inputs), labels)
+    loss.backward()
+
+artifact = capture.trace_artifact
+schedule = agent_make_schedule(artifact.trace)  # only D2H/H2D/release actions
+session = OffloadSession.from_trace(artifact, schedule)
+try:
+    with session:
+        loss = criterion(model(inputs), labels)
+        loss.backward()
+finally:
+    session.close()
+    capture.close()
+```
+
+如果希望复用已有 `OffloadSession` 的 residency manager，也可以在 warmup
+退出后调用 `session.install_schedule(schedule)`。不调用这两个接口时，
+`OffloadSession` 仍默认使用 PeakPlanner，现有训练代码无需修改。
+
+### 分配器预热
+
+trace 还可以用于预热显存 allocator，减少 replay 中首次申请大块显存时的查找、扩展和
+碎片整理等待。它是与 HyperOffload 并行的可选 context，不改 tensor 所有权，也不改
+卸载计划；只有显式设置 `enabled=True` 才会申请临时块并释放给 caching allocator。
+Ascend 上还可以设置 `use_mem_pool=True`，将 replay 分配路由到独立的 `torch_npu` memory pool。
+
+```python
+from hyper_offload import AllocationConfig, AllocationSession
+
+allocation = AllocationSession(
+    artifact,
+    AllocationConfig(enabled=True, max_preallocate_mb=1024),
+)
+with allocation:
+    with OffloadSession.from_trace(artifact, schedule):
+        loss = criterion(model(inputs), labels)
+        loss.backward()
+```
+
+这只覆盖 trace 中可见的 activation storage，不能替代算子 workspace 或框架通信 buffer
+的分配；`max_preallocate_mb` 应根据空闲显存设置，避免预热本身造成 OOM。
 
 ## Native Autograd Saved Tensors
 
@@ -221,12 +285,24 @@ are supported by the eager runtime; CPU is useful for compile-path validation.
 | --- | --- |
 | `OffloadConfig` | Device activation budget, host budget, and planner options |
 | `OffloadSession` | Eager dispatch warmup, trace capture, and planned replay |
+| `TraceSession` | Capture an eager trace without selecting a residency plan |
+| `TraceArtifact` / `ResidencySchedule` | Trace and unload/load IR exposed to an agent |
+| `validate_schedule` | Validate external storage and operator boundaries before replay |
+| `AllocationSession` | Prime the PyTorch/NPU allocator cache from a trace, disabled by default |
 | `SavedTensorSession` | Native autograd saved-tensor hooks with host offload |
 | `calibrate_bandwidth` | Direction-aware pinned-copy calibration |
 | `skip_offload` | Mark an eager opaque region or a compile graph boundary |
 | `integrations.mindspeed.install` | Integrate with a Megatron/MindSpeed schedule |
 | `integrations.hyperparallel.attach` | Integrate with an eager trainer or graph compiler |
 | `OffloadBackend` | AOTAutograd/FX compile backend |
+
+For a decoupled eager trace, the captured operator order is not used as a
+dynamic replay cursor. With `OffloadConfig(expose_checkpoint_inputs=True)` in
+the MindSpeed schedule integration, non-reentrant checkpoint inputs are exposed
+only for the duration of each schedule call. `TraceSession` supplies facts;
+SavedTensor replay follows the real native-autograd pack/unpack events for
+offload and prefetch, so dynamic networks do not need hand-written
+`skip_offload` patches.
 
 ### Eager training
 
@@ -255,6 +331,64 @@ The first eager pass captures a trace and builds a residency plan. Later passes
 replay the plan. Eager replay requires stable operator structure, tensor metadata,
 and relevant aliases. Dynamic regions can be wrapped with `skip_offload`.
 
+### Agent-controlled planning
+
+Use `TraceSession` when trace capture and residency planning should be separate.
+The agent receives `TraceArtifact.trace` and returns a `ResidencySchedule`; trace capture does not perform online eviction, and the
+runtime remains responsible for operator execution, metadata/alias validation,
+and rejecting invalid storage or operator references.
+
+```python
+from hyper_offload import OffloadConfig, OffloadSession, TraceSession
+
+with TraceSession(OffloadConfig(max_resident_activation_mb=256)) as capture:
+    loss = criterion(model(inputs), labels)
+    loss.backward()
+
+artifact = capture.trace_artifact
+schedule = agent_make_schedule(artifact.trace)
+session = OffloadSession.from_trace(artifact, schedule)
+try:
+    with session:
+        loss = criterion(model(inputs), labels)
+        loss.backward()
+finally:
+    session.close()
+    capture.close()
+```
+
+For an existing session, `session.install_schedule(schedule)` replaces the
+default plan after warmup. Without either API, `OffloadSession` keeps its
+default PeakPlanner behavior.
+
+### Allocator warmup
+
+The trace can also prime the device allocator to reduce search, expansion, and
+fragmentation waits when replay first requests large activation blocks. This is
+an optional context parallel to HyperOffload; it does not change tensor
+ownership or the residency schedule and only allocates temporary blocks when
+`enabled=True`.
+
+On Ascend, `use_mem_pool=True` additionally routes replay allocations through
+an independent `torch_npu` memory pool.
+
+```python
+from hyper_offload import AllocationConfig, AllocationSession
+
+allocation = AllocationSession(
+    artifact,
+    AllocationConfig(enabled=True, max_preallocate_mb=1024),
+)
+with allocation:
+    with OffloadSession.from_trace(artifact, schedule):
+        loss = criterion(model(inputs), labels)
+        loss.backward()
+```
+
+This covers activation storage visible in the trace, not opaque operator
+workspaces or framework communication buffers. Set `max_preallocate_mb` from
+available device memory so allocator warmup itself cannot cause OOM.
+
 ### Saved tensors
 
 Use `SavedTensorSession` when dispatch tracing is too expensive or a large opaque
@@ -275,6 +409,10 @@ with attach(trainer, OffloadConfig(
 ), session_factory=factory):
     trainer.train()
 ```
+
+The decoupled `TraceSession` path selects this saved-tensor replay backend on an
+accelerator. It keeps the agent schedule as the policy boundary while using
+actual autograd consumption order for correctness.
 
 ### Integrations
 

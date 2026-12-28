@@ -16,10 +16,14 @@
 
 from hyper_offload.execution.replay import ReplayExecutor
 from hyper_offload.execution.replay import GraphReplayExecutor
+from hyper_offload.execution.replay import AdaptiveReplayExecutor
+from hyper_offload.execution.replay import SavedTensorReplayExecutor
 from hyper_offload.execution.warmup import WarmupExecutor
 
 __all__ = [
     "WarmupExecutor",
     "ReplayExecutor",
     "GraphReplayExecutor",
+    "AdaptiveReplayExecutor",
+    "SavedTensorReplayExecutor",
 ]

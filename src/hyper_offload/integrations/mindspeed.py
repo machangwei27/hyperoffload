@@ -7,11 +7,13 @@ from __future__ import annotations
 import importlib
 import inspect
 import logging
+from contextlib import nullcontext
 from collections.abc import Callable
 from functools import partial, update_wrapper
 from types import ModuleType
 
 from hyper_offload import OffloadConfig, OffloadSession, SavedTensorSession
+from hyper_offload.integrations.checkpoint import expose_checkpoint_inputs
 
 logger = logging.getLogger(__name__)
 
@@ -51,18 +53,22 @@ class OffloadedSchedule:
         for name, parameter in self.signature.parameters.items():
             if parameter.kind == inspect.Parameter.VAR_KEYWORD:
                 arguments.update(bound.arguments.get(name, {}))
-        if arguments.get("forward_only", False):
-            return self.schedule(*args, **kwargs)
-        # FSDP2 creates unsharded parameter views lazily in its first schedule.
-        # Keep that one-time materialization outside the steady-state trace.
-        if not self._fsdp2_primed and _uses_fsdp2_model(arguments.get("model")):
-            result = self.schedule(*args, **kwargs)
-            self._fsdp2_primed = True
-            return result
-        if self.session is None:
-            self.session = self.session_factory(self.config)
-        with self.session:
-            return self.schedule(*args, **kwargs)
+        checkpoint_context = nullcontext()
+        if getattr(self.config, "expose_checkpoint_inputs", False):
+            checkpoint_context = expose_checkpoint_inputs(arguments.get("model"))
+        with checkpoint_context:
+            if arguments.get("forward_only", False):
+                return self.schedule(*args, **kwargs)
+            # FSDP2 creates unsharded parameter views lazily in its first schedule.
+            # Keep that one-time materialization outside the steady-state trace.
+            if not self._fsdp2_primed and _uses_fsdp2_model(arguments.get("model")):
+                result = self.schedule(*args, **kwargs)
+                self._fsdp2_primed = True
+                return result
+            if self.session is None:
+                self.session = self.session_factory(self.config)
+            with self.session:
+                return self.schedule(*args, **kwargs)
 
     def close(self) -> None:
         """Close the owned session after all schedules have finished."""

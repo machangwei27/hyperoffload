@@ -24,16 +24,33 @@ schedule to hide transfer latency.
 from . import _patch_accelerator
 
 from .api.config import OffloadConfig
+from .api.allocation import AllocationConfig, AllocationSession
 from .api.opaque import skip_offload
-from .api.session import OffloadSession
+from .api.session import OffloadSession, TraceSession
 from .api.saved import SavedTensorSession
+from .ir.allocation import AllocationBucket, AllocationPlan
+from .ir.artifact import TraceArtifact
+from .ir.schedule import ResidencyAction, ResidencyActionType, ResidencySchedule
+from .planning.allocation import build_allocation_plan
+from .planning.validation import validate_schedule
 from .runtime.bandwidth import TransferProfile, calibrate_bandwidth
 
 __version__ = "0.2.0"
 
 __all__ = [
     "OffloadConfig",
+    "AllocationConfig",
+    "AllocationSession",
+    "AllocationBucket",
+    "AllocationPlan",
+    "build_allocation_plan",
     "OffloadSession",
+    "TraceSession",
+    "TraceArtifact",
+    "ResidencyAction",
+    "ResidencyActionType",
+    "ResidencySchedule",
+    "validate_schedule",
     "SavedTensorSession",
     "TransferProfile",
     "calibrate_bandwidth",

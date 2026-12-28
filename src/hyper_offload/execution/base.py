@@ -100,7 +100,10 @@ class OpaqueRegionEnd(torch.autograd.Function):
         # on_op_end has already been called and cached output_bindings
         # via apply_shadows; use them to avoid a redundant traversal.
         # pylint: disable=protected-access
-        wrapped = tuple(executor.apply_shadows(outputs, executor._last_output_bindings))
+        if executor.shadow_outputs:
+            wrapped = tuple(executor.apply_shadows(outputs, executor._last_output_bindings))
+        else:
+            wrapped = outputs
         non_differentiable = [
             value
             for original, value in zip(outputs, wrapped)
@@ -142,6 +145,8 @@ class BaseExecutor(ABC):
     def __init__(
         self,
         residency_manager: ResidencyManager,
+        *,
+        shadow_outputs: bool = True,
     ) -> None:
         self._dispatch_lock = RLock()
         self._thread_state = local()
@@ -151,6 +156,7 @@ class BaseExecutor(ABC):
         self._input_leases: Counter[int] = Counter()
         self._retirement_queue: deque[int] = deque()
         self.residency_manager = residency_manager
+        self.shadow_outputs = shadow_outputs
         #: sid -> WeakSet of alive shadows (used only for ``retained_sids``
         #: computation at the end of warmup.
         self._alive_shadows: dict[int, weakref.WeakSet[ShadowTensor]] = defaultdict(weakref.WeakSet)

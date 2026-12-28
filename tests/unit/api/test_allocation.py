@@ -1,0 +1,94 @@
+"""Tests for the optional trace-driven allocator warmup."""
+
+import pytest
+import torch
+from unittest.mock import patch
+
+from hyper_offload import AllocationConfig, AllocationSession, TraceArtifact
+from hyper_offload.ir.replay import OpGuide
+from hyper_offload.ir.trace import AccessKind, ActivationTrace, StorageAccess, TraceOp
+from hyper_offload.planning import build_allocation_plan
+
+
+def _trace():
+    return ActivationTrace(
+        ops=[
+            TraceOp("make_a", accesses=[StorageAccess(0, 1, AccessKind.WRITE)]),
+            TraceOp(
+                "make_b",
+                accesses=[
+                    StorageAccess(1, 2, AccessKind.WRITE),
+                    StorageAccess(1, 1, AccessKind.READ),
+                ],
+            ),
+            TraceOp(
+                "consume",
+                accesses=[
+                    StorageAccess(2, 1, AccessKind.READ),
+                    StorageAccess(2, 2, AccessKind.READ),
+                ],
+            ),
+        ],
+        storage_sizes={1: 8, 2: 16},
+    )
+
+
+def test_build_allocation_plan_uses_maximum_concurrent_lifetimes():
+    plan = build_allocation_plan(_trace(), alignment_bytes=1)
+    assert [(bucket.size_bytes, bucket.count) for bucket in plan.buckets] == [(8, 1), (16, 1)]
+    assert plan.total_bytes == 24
+    assert plan.trace_peak_bytes == 24
+
+
+def test_build_allocation_plan_respects_cap_and_alignment():
+    plan = build_allocation_plan(_trace(), max_bytes=16, alignment_bytes=8)
+    assert plan.total_bytes <= 16
+    assert all(bucket.size_bytes % 8 == 0 for bucket in plan.buckets)
+    assert plan.full_bytes == 24
+
+
+def test_allocation_session_is_opt_in_and_does_not_change_tensor_values():
+    artifact = TraceArtifact(_trace(), tuple(OpGuide(op.name) for op in _trace().ops))
+    disabled = AllocationSession(artifact, AllocationConfig(device="cpu"))
+    with disabled:
+        pass
+    assert disabled.stats["allocated_bytes"] == 0
+
+    enabled = AllocationSession(
+        artifact,
+        AllocationConfig(enabled=True, device="cpu", min_bytes=1, alignment_bytes=1),
+    )
+    value = torch.arange(4)
+    with enabled:
+        torch.testing.assert_close(value, torch.arange(4))
+    assert enabled.stats["allocated_bytes"] == enabled.plan.total_bytes
+    assert enabled.stats["blocks"] == enabled.plan.block_count
+    enabled.close()
+
+
+def test_allocation_config_rejects_invalid_limits():
+    with pytest.raises(ValueError):
+        AllocationConfig(min_bytes=-1)
+    with pytest.raises(ValueError):
+        AllocationConfig(alignment_bytes=0)
+
+
+def test_mem_pool_requires_backend_support():
+    session = AllocationSession(
+        _trace(),
+        AllocationConfig(enabled=True, use_mem_pool=True, device="cpu", min_bytes=1),
+    )
+    with pytest.raises(RuntimeError, match="does not provide MemPool"):
+        session.__enter__()
+
+
+def test_default_accelerator_device_includes_current_index():
+    session = AllocationSession(
+        None,
+        AllocationConfig(enabled=True, use_mem_pool=True),
+        plan=build_allocation_plan(_trace()),
+    )
+    with patch("torch.accelerator.is_available", return_value=True), patch(
+        "torch.accelerator.current_accelerator", return_value="npu"
+    ), patch.object(torch.npu, "current_device", return_value=3):
+        assert session._resolve_device() == torch.device("npu:3")

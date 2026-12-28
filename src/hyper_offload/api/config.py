@@ -44,6 +44,8 @@ class OffloadConfig:
             residency action or ShadowTensor binding. Operator identity and
             output leaf count remain checked.
         transfer_profile: Calibrated copy costs for bandwidth-aware planning.
+        expose_checkpoint_inputs: Make non-reentrant checkpoint inputs visible
+            to saved-tensor hooks in the framework integration.
 
     """
 
@@ -55,6 +57,7 @@ class OffloadConfig:
     record_cache_reclaim: bool = False
     fast_replay: bool = False
     transfer_profile: TransferProfile | None = None
+    expose_checkpoint_inputs: bool = False
 
     def __post_init__(self):
         if self.transfer_profile is not None and not isinstance(self.transfer_profile, TransferProfile):
@@ -69,6 +72,8 @@ class OffloadConfig:
             raise TypeError('record_cache_reclaim must be a boolean')
         if not isinstance(self.fast_replay, bool):
             raise TypeError('fast_replay must be a boolean')
+        if not isinstance(self.expose_checkpoint_inputs, bool):
+            raise TypeError('expose_checkpoint_inputs must be a boolean')
         for name in ("max_resident_activation_mb", "max_offload_activation_mb"):
             value = getattr(self, name)
             if isinstance(value, bool):

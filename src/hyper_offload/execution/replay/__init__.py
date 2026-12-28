@@ -21,8 +21,12 @@ trace.
 
 from hyper_offload.execution.replay.executor import ReplayExecutor
 from hyper_offload.execution.replay.graph import GraphReplayExecutor
+from hyper_offload.execution.replay.adaptive import AdaptiveReplayExecutor
+from hyper_offload.execution.replay.saved import SavedTensorReplayExecutor
 
 __all__ = [
     "ReplayExecutor",
     "GraphReplayExecutor",
+    "AdaptiveReplayExecutor",
+    "SavedTensorReplayExecutor",
 ]
