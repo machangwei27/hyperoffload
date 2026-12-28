@@ -24,6 +24,23 @@ _active_saved = ContextVar("hyper_offload_saved_session", default=None)
 logger = logging.getLogger(__name__)
 
 
+def _release_device_buffer(raw, pool, device):
+    """Return a restored raw buffer after its last Python tensor reference dies."""
+    fence = None
+    try:
+        event = torch.Event(device=device)
+        event.record(torch.accelerator.current_stream(device))
+        fence = ReuseFence(event)
+    except (AttributeError, RuntimeError):
+        # Test doubles and unusual backends may not expose events. Synchronize
+        # before immediate reuse instead of risking a write-after-read race.
+        try:
+            torch.accelerator.synchronize(device)
+        except (AttributeError, RuntimeError):
+            pass
+    pool.release(raw, fence)
+
+
 @dataclass
 class _Snapshot:
     index: int
@@ -77,8 +94,6 @@ class SavedTensorSession:
         self.mode = "warmup"
         self.prefetch_enabled = True
         self.stats = {}
-        self._device_allocations = []
-        self._consumer_streams = []
 
     def __enter__(self):
         from hyper_offload.api.session import OffloadSession
@@ -150,7 +165,7 @@ class SavedTensorSession:
                 try:
                     restored = raw.view(packet.host.dtype).view(packet.host.shape)
                     restored.copy_(packet.host, non_blocking=True)
-                    self._device_allocations.append(raw)
+                    weakref.finalize(restored, _release_device_buffer, raw, self.device_pool, packet.device)
                 except BaseException:
                     self.device_pool.release(raw)
                     raise
@@ -187,8 +202,6 @@ class SavedTensorSession:
             tensor, done = ready if ready is not None else self._reload(saved)
             consumer.wait_event(done)
             tensor.record_stream(consumer)
-            if self.device_pool is not None and all(stream is not consumer for stream in self._consumer_streams):
-                self._consumer_streams.append(consumer)
             if self.mode == "warmup":
                 event = torch.Event(device=saved.device, enable_timing=True)
                 event.record(consumer)
@@ -237,18 +250,6 @@ class SavedTensorSession:
             self._hooks.__exit__(exc_type, exc_value, traceback)
             if self._stream is not None:
                 self._stream.synchronize()
-            if self._device_allocations:
-                fences = []
-                for stream in self._consumer_streams:
-                    try:
-                        event = torch.Event(device=self._device_allocations[0].device)
-                        event.record(stream)
-                        fences.append(event)
-                    except (AttributeError, RuntimeError):
-                        stream.synchronize()
-                fence = ReuseFence(*fences) if fences else None
-                for raw in self._device_allocations:
-                    self.device_pool.release(raw, fence)
             for packet in self._packets:
                 self.pool.release(packet.host)
             if exc_type is None and self.mode == "warmup" and self._reads:
@@ -276,8 +277,6 @@ class SavedTensorSession:
             self._ready.clear()
             self._packets.clear()
             self._events.clear()
-            self._device_allocations.clear()
-            self._consumer_streams.clear()
             self._hooks = None
             _active_saved.reset(self._token)
             self._token = None
