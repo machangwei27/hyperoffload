@@ -4,7 +4,15 @@ import pytest
 import torch
 from unittest.mock import patch
 
-from hyper_offload import AllocationConfig, AllocationSession, TraceArtifact
+from hyper_offload import (
+    AllocationConfig,
+    AllocationSession,
+    OffloadConfig,
+    OffloadSession,
+    TraceArtifact,
+    TransferProfile,
+)
+from hyper_offload.api.allocation import _active_allocation
 from hyper_offload.ir.replay import OpGuide
 from hyper_offload.ir.trace import AccessKind, ActivationTrace, StorageAccess, TraceOp
 from hyper_offload.planning import build_allocation_plan
@@ -60,9 +68,12 @@ def test_allocation_session_is_opt_in_and_does_not_change_tensor_values():
     )
     value = torch.arange(4)
     with enabled:
+        assert _active_allocation.get() is enabled
         torch.testing.assert_close(value, torch.arange(4))
+    assert _active_allocation.get() is None
     assert enabled.stats["allocated_bytes"] == enabled.plan.total_bytes
     assert enabled.stats["blocks"] == enabled.plan.block_count
+    assert enabled.stats["allocation_calls"] == 1
     enabled.close()
 
 
@@ -92,3 +103,26 @@ def test_default_accelerator_device_includes_current_index():
         "torch.accelerator.current_accelerator", return_value="npu"
     ), patch.object(torch.npu, "current_device", return_value=3):
         assert session._resolve_device() == torch.device("npu:3")
+
+
+def test_active_allocation_preserves_cache_at_replay_boundary():
+    session = OffloadSession(
+        OffloadConfig(
+            trim_before_replay=True,
+            transfer_profile=TransferProfile(((1, 1.0, 1.0),)),
+        )
+    )
+    session.mode = "replay"
+    allocation = AllocationSession(
+        _trace(), AllocationConfig(enabled=True, device="cpu", min_bytes=1)
+    )
+    try:
+        with allocation:
+            with patch("hyper_offload.api.session._empty_accelerator_cache") as trim, \
+                    patch.object(session.residency_manager, "wait_for_transfers"), \
+                    patch.object(session.executor, "finish"):
+                with session:
+                    pass
+            trim.assert_not_called()
+    finally:
+        session.close()

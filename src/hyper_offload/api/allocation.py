@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import torch
@@ -25,6 +26,14 @@ from hyper_offload.ir.allocation import AllocationPlan
 from hyper_offload.ir.artifact import TraceArtifact
 from hyper_offload.ir.trace import ActivationTrace
 from hyper_offload.planning.allocation import build_allocation_plan
+
+
+# An active allocation warmup owns the allocator cache it just primed.  Eager
+# replay consults this marker to avoid trimming those blocks at the next
+# session boundary.
+_active_allocation: ContextVar[AllocationSession | None] = ContextVar(
+    "hyper_offload_active_allocation", default=None
+)
 
 
 @dataclass
@@ -94,6 +103,7 @@ class AllocationSession:
         if not isinstance(self.plan, AllocationPlan):
             raise TypeError("plan must be an AllocationPlan")
         self._closed = False
+        self._token = None
         self._pool = None
         self._pool_context = None
         self.stats = {
@@ -102,17 +112,19 @@ class AllocationSession:
             "requested_bytes": self.plan.total_bytes,
             "allocated_bytes": 0,
             "blocks": 0,
+            "allocation_calls": 0,
             "failed": False,
         }
 
     def __enter__(self):
-        if self._closed:
+        if self._closed or self._token is not None:
             raise RuntimeError("AllocationSession is closed")
         if not self.config.enabled or not self.plan.buckets:
             return self
         try:
             self._enter_mem_pool()
             self._prime()
+            self._token = _active_allocation.set(self)
         except RuntimeError as error:
             self.stats["failed"] = True
             self._leave_mem_pool()
@@ -153,19 +165,27 @@ class AllocationSession:
         device = self._resolve_device()
         blocks = []
         with _disable_current_modes():
-            for bucket in self.plan.buckets:
-                for _ in range(bucket.count):
-                    blocks.append(torch.empty(bucket.size_bytes, dtype=torch.uint8, device=device))
+            # Reserve the selected peak as one contiguous free block.  The
+            # caching allocator can split it for later requests, while a
+            # single call avoids making allocator warmup itself a scheduling
+            # bubble when a trace contains many distinct tensor sizes.
+            blocks.append(torch.empty(self.plan.total_bytes, dtype=torch.uint8, device=device))
         self.stats["allocated_bytes"] = sum(block.numel() for block in blocks)
-        self.stats["blocks"] = len(blocks)
+        self.stats["blocks"] = self.plan.block_count
+        self.stats["allocation_calls"] = 1
         del blocks
 
     def close(self) -> None:
         """Close the control object; cached allocator blocks remain available."""
         if self._closed:
             return
-        self._leave_mem_pool()
-        self._closed = True
+        try:
+            self._leave_mem_pool()
+        finally:
+            if self._token is not None:
+                _active_allocation.reset(self._token)
+                self._token = None
+            self._closed = True
 
     def _leave_mem_pool(self) -> None:
         if self._pool_context is None:

@@ -385,6 +385,7 @@ class OffloadSession:
     def __enter__(self):
         """Enter the runtime context."""
         from hyper_offload.api.saved import _active_saved
+        from hyper_offload.api.allocation import _active_allocation
 
         if self._closed:
             raise RuntimeError("OffloadSession is closed")
@@ -395,7 +396,7 @@ class OffloadSession:
         if self._cleanup_failed:
             raise RuntimeError("cannot reuse OffloadSession after a cleanup failure")
         self.last_trim_seconds = 0.0
-        if self.mode == "replay" and self.trim_before_replay:
+        if self.mode == "replay" and self.trim_before_replay and _active_allocation.get() is None:
             trim_started = time.perf_counter()
             if self._virtual_cache_supported is not False:
                 supported = _empty_accelerator_cache(retain_physical=True)

@@ -47,19 +47,27 @@ def build_allocation_plan(
     _validate_nonnegative_integer(min_bytes, "min_bytes")
     _validate_positive_integer(alignment_bytes, "alignment_bytes")
 
+    # Build storage lifetimes in one pass.  Re-scanning every op for every
+    # storage is quadratic on large eager traces (DS61 has tens of thousands
+    # of ops and thousands of storage IDs) and would turn preallocation into a
+    # multi-minute CPU bubble after trace capture.
+    first_access: dict[int, int] = {}
+    last_access: dict[int, int] = {}
+    for op_id, op in enumerate(trace.ops):
+        for access in op.accesses:
+            sid = access.storage_id
+            if sid in trace.storage_sizes:
+                first_access.setdefault(sid, op_id)
+                last_access[sid] = op_id
+
     events: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))
     for sid, size in trace.storage_sizes.items():
-        accesses = [
-            access.op_id
-            for op in trace.ops
-            for access in op.accesses
-            if access.storage_id == sid
-        ]
-        if not accesses or size < min_bytes:
+        first = first_access.get(sid)
+        if first is None or size < min_bytes:
             continue
         aligned = _align(size, alignment_bytes)
-        events[min(accesses)][aligned] += 1
-        events[max(accesses) + 1][aligned] -= 1
+        events[first][aligned] += 1
+        events[last_access[sid] + 1][aligned] -= 1
 
     current: dict[int, int] = defaultdict(int)
     peak_counts: dict[int, int] = defaultdict(int)

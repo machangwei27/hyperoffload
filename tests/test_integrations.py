@@ -10,8 +10,10 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 
-from hyper_offload import OffloadConfig, OffloadSession
+from hyper_offload import AllocationConfig, OffloadConfig, OffloadSession, TraceArtifact
 from hyper_offload.integrations import hyperparallel, mindspeed
+from hyper_offload.ir.replay import OpGuide
+from hyper_offload.ir.trace import AccessKind, ActivationTrace, StorageAccess, TraceOp
 from hyper_offload.runtime.pinned_memory import PinnedMemoryPool
 from hyper_offload.runtime.residency import ResidencyManager
 
@@ -21,6 +23,14 @@ def make_session():
     session.__enter__ = Mock()
     session.__exit__ = Mock(return_value=False)
     return session
+
+
+def allocation_artifact():
+    trace = ActivationTrace(
+        ops=[TraceOp("make", accesses=[StorageAccess(0, 1, AccessKind.WRITE)])],
+        storage_sizes={1: 8},
+    )
+    return TraceArtifact(trace, (OpGuide("make"),))
 
 
 def test_mindspeed_install_reuses_schedule_and_restores_original():
@@ -94,6 +104,29 @@ def test_mindspeed_can_expose_checkpoint_inputs_around_each_schedule():
     checkpoint_context.__exit__.assert_called_once()
     session.__enter__.assert_called_once()
     wrapper.close()
+
+
+def test_mindspeed_starts_optional_allocator_warmup_after_first_trace():
+    model = SimpleNamespace(parameters=lambda: iter(()))
+    schedule = Mock(return_value=7)
+    schedule.__signature__ = inspect.signature(lambda model, *, forward_only=False: None)
+    session = make_session()
+    session.mode = "replay"
+    session.trace_artifact = allocation_artifact()
+    allocation_config = AllocationConfig(enabled=True, device="cpu", min_bytes=1)
+
+    wrapper = mindspeed.wrap_schedule(
+        schedule,
+        OffloadConfig(),
+        lambda _: session,
+        allocation_config,
+    )
+    assert wrapper(model) == 7
+    assert wrapper.allocation_session is not None
+    assert wrapper.allocation_session.stats["allocated_bytes"] == 8
+    wrapper.close()
+    assert wrapper.allocation_session is None
+    session.close.assert_called_once()
 
 
 def test_hyperparallel_attach_uses_existing_context_and_restores_it():

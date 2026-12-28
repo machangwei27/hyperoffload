@@ -7,7 +7,13 @@ from copy import deepcopy
 import pytest
 import torch
 
-from hyper_offload import OffloadConfig, TraceSession, TransferProfile
+from hyper_offload import (
+    AllocationConfig,
+    AllocationSession,
+    OffloadConfig,
+    TraceSession,
+    TransferProfile,
+)
 from hyper_offload.planning.peak import PeakResidencyPlanner
 
 
@@ -50,6 +56,7 @@ def test_trace_replay_offload_is_bitwise_identical_to_plain_training():
         transfer_profile=TransferProfile(((32 << 20, 1.0, 1.0),)),
     )
     session = TraceSession(config)
+    allocation = None
     try:
         trace_input = inputs.detach().clone().requires_grad_()
         with session:
@@ -62,6 +69,16 @@ def test_trace_replay_offload_is_bitwise_identical_to_plain_training():
             for action in actions
         ), "test must execute at least one activation round-trip"
         session.install_schedule(schedule)
+        allocation = AllocationSession(
+            session.trace_artifact,
+            AllocationConfig(
+                enabled=True,
+                device=device,
+                max_preallocate_mb=1,
+                min_bytes=1 << 20,
+            ),
+        )
+        allocation.__enter__()
 
         candidate.zero_grad(set_to_none=True)
         replay_input = inputs.detach().clone().requires_grad_()
@@ -83,4 +100,6 @@ def test_trace_replay_offload_is_bitwise_identical_to_plain_training():
         for index, (actual, expected) in enumerate(zip(candidate.parameters(), reference.parameters())):
             _assert_equal(actual, expected, f"updated parameter {index}")
     finally:
+        if allocation is not None:
+            allocation.close()
         session.close()

@@ -126,6 +126,20 @@ with allocation:
         loss.backward()
 ```
 
+MindSpeed 集成也可以直接传入独立的 `allocation_config`。首个 schedule 完成 trace 后，组件会自动预热
+allocator；后续 schedule 复用这些缓存块。省略该参数或保持 `enabled=False` 时，行为与基线完全一致：
+
+```python
+plugin = install(
+    OffloadConfig(max_resident_activation_mb=24576),
+    allocation_config=AllocationConfig(
+        enabled=True,
+        max_preallocate_mb=1024,
+        min_bytes=1 << 20,
+    ),
+)
+```
+
 这只覆盖 trace 中可见的 activation storage，不能替代算子 workspace 或框架通信 buffer
 的分配；`max_preallocate_mb` 应根据空闲显存设置，避免预热本身造成 OOM。
 
@@ -383,6 +397,21 @@ with allocation:
     with OffloadSession.from_trace(artifact, schedule):
         loss = criterion(model(inputs), labels)
         loss.backward()
+```
+
+The MindSpeed integration accepts the allocator option independently from the
+offload config. It primes the allocator after the first schedule trace and
+keeps those cached blocks for later schedules:
+
+```python
+plugin = install(
+    OffloadConfig(max_resident_activation_mb=24576),
+    allocation_config=AllocationConfig(
+        enabled=True,
+        max_preallocate_mb=1024,
+        min_bytes=1 << 20,
+    ),
+)
 ```
 
 This covers activation storage visible in the trace, not opaque operator
